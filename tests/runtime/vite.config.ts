@@ -4,9 +4,7 @@ import dts from 'vite-plugin-dts'
 
 export default defineConfig({
   plugins: [
-    dts({
-      rollupTypes: true,
-    }),
+    dts({ rollupTypes: true }),
   ],
   build: {
     outDir: "./dist",
@@ -16,6 +14,9 @@ export default defineConfig({
       name: "runtime",
       fileName: "index",
       formats: ["es"],
+    },
+    rollupOptions: {
+      external: (source) => source.startsWith("wasi:") || source.startsWith("trailbase:"),
     },
   },
 })
