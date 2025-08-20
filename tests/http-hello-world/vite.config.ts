@@ -5,7 +5,7 @@ export default defineConfig({
     outDir: "./dist",
     minify: false,
     lib: {
-      entry: "./src/index.ts",
+      entry: "./src/component.js",
       name: "runtime",
       fileName: "index",
       formats: ["es"],
