@@ -8226,6 +8226,7 @@ name = "trailbase-wasm-guest"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "futures-util",
  "log",
