@@ -42,11 +42,13 @@ pub struct Database {
   pub name: String,
 }
 
-struct LockedConnections(RwLock<Vec<rusqlite::Connection>>);
+#[derive(Default)]
+struct ConnectionVec(Vec<rusqlite::Connection>);
 
-// NOTE: We must never access the same connection concurrently even as &Connection, due to
-// Statement cache. We can ensure this by uniquely assigning one connection to each thread.
-unsafe impl Sync for LockedConnections {}
+// NOTE: We must never access the same connection concurrently even as immutable &Connection, due
+// to intrinsic statement cache. We can ensure this by uniquely assigning one connection to each
+// thread.
+unsafe impl Sync for ConnectionVec {}
 
 /// The result returned on method calls in this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -77,7 +79,7 @@ impl Default for Options {
 pub struct Connection {
   reader: Sender<Message>,
   writer: Sender<Message>,
-  conns: Arc<LockedConnections>,
+  conns: Arc<RwLock<ConnectionVec>>,
 }
 
 impl Connection {
@@ -135,14 +137,17 @@ impl Connection {
         conns.push(new_conn()?);
       }
 
-      Arc::new(LockedConnections(RwLock::new(conns)))
+      Arc::new(RwLock::new(ConnectionVec(conns)))
     };
 
     // Spawn writer.
     let (shared_write_sender, shared_write_receiver) = kanal::unbounded::<Message>();
     let conns_clone = conns.clone();
-    std::thread::spawn(move || event_loop(0, conns_clone, shared_write_receiver));
+    std::thread::spawn(move || {
+      event_loop(0, conns_clone, shared_write_receiver);
+    });
 
+    // Spawn readers.
     let shared_read_sender = if n_read_threads > 0 {
       let (shared_read_sender, shared_read_receiver) = kanal::unbounded::<Message>();
       for i in 0..n_read_threads {
@@ -171,7 +176,7 @@ impl Connection {
     use parking_lot::lock_api::RwLock;
 
     let (shared_write_sender, shared_write_receiver) = kanal::unbounded::<Message>();
-    let conns = Arc::new(LockedConnections(RwLock::new(vec![conn])));
+    let conns = Arc::new(RwLock::new(ConnectionVec(vec![conn])));
     let conns_clone = conns.clone();
     std::thread::spawn(move || event_loop(0, conns_clone, shared_write_receiver));
 
@@ -194,7 +199,7 @@ impl Connection {
   #[inline]
   pub fn write_lock(&self) -> LockGuard<'_> {
     return LockGuard {
-      guard: self.conns.0.write(),
+      guard: self.conns.write(),
     };
   }
 
@@ -202,9 +207,23 @@ impl Connection {
   pub fn try_write_lock_for(&self, duration: tokio::time::Duration) -> Option<LockGuard<'_>> {
     return self
       .conns
-      .0
       .try_write_for(duration)
       .map(|guard| LockGuard { guard });
+  }
+
+  #[inline]
+  pub fn write_arc_lock(&self) -> ArcLockGuard {
+    return ArcLockGuard {
+      guard: self.conns.write_arc(),
+    };
+  }
+
+  #[inline]
+  pub fn try_write_arc_lock_for(&self, duration: tokio::time::Duration) -> Option<ArcLockGuard> {
+    return self
+      .conns
+      .try_write_arc_for(duration)
+      .map(|guard| ArcLockGuard { guard });
   }
 
   /// Call a function in background thread and get the result
@@ -490,8 +509,8 @@ impl Connection {
   }
 
   pub fn attach(&self, path: &str, name: &str) -> Result<()> {
-    let lock = self.conns.0.write();
-    for conn in &*lock {
+    let lock = self.conns.write();
+    for conn in &lock.0 {
       conn.execute(&format!("ATTACH DATABASE '{path}' AS {name} "), ())?;
     }
     return Ok(());
@@ -530,8 +549,8 @@ impl Connection {
     }
 
     let mut errors = vec![];
-    let conns: Vec<_> = std::mem::take(&mut self.conns.0.write());
-    for conn in conns {
+    let conns: ConnectionVec = std::mem::take(&mut self.conns.write());
+    for conn in conns.0 {
       if let Err((_, err)) = conn.close() {
         errors.push(err);
       };
@@ -552,16 +571,16 @@ impl Debug for Connection {
   }
 }
 
-fn event_loop(id: usize, conns: Arc<LockedConnections>, receiver: Receiver<Message>) {
+fn event_loop(id: usize, conns: Arc<RwLock<ConnectionVec>>, receiver: Receiver<Message>) {
   while let Ok(message) = receiver.recv() {
     match message {
       Message::RunConst(f) => {
-        let lock = conns.0.read();
-        f(&lock[id])
+        let lock = conns.read();
+        f(&lock.0[id])
       }
       Message::RunMut(f) => {
-        let mut lock = conns.0.write();
-        f(&mut lock[0])
+        let mut lock = conns.write();
+        f(&mut lock.0[0])
       }
       Message::Terminate => {
         return;
@@ -615,21 +634,40 @@ pub fn extract_record_values(case: &PreUpdateCase) -> Option<Vec<Value>> {
 }
 
 pub struct LockGuard<'a> {
-  guard: parking_lot::RwLockWriteGuard<'a, Vec<rusqlite::Connection>>,
+  guard: parking_lot::RwLockWriteGuard<'a, ConnectionVec>,
 }
 
 impl Deref for LockGuard<'_> {
   type Target = rusqlite::Connection;
   #[inline]
   fn deref(&self) -> &rusqlite::Connection {
-    return &self.guard.deref()[0];
+    return &self.guard.deref().0[0];
   }
 }
 
 impl DerefMut for LockGuard<'_> {
   #[inline]
   fn deref_mut(&mut self) -> &mut rusqlite::Connection {
-    return &mut self.guard.deref_mut()[0];
+    return &mut self.guard.deref_mut().0[0];
+  }
+}
+
+pub struct ArcLockGuard {
+  guard: parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ConnectionVec>,
+}
+
+impl Deref for ArcLockGuard {
+  type Target = rusqlite::Connection;
+  #[inline]
+  fn deref(&self) -> &rusqlite::Connection {
+    return &self.guard.deref().0[0];
+  }
+}
+
+impl DerefMut for ArcLockGuard {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut rusqlite::Connection {
+    return &mut self.guard.deref_mut().0[0];
   }
 }
 
